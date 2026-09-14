@@ -15,7 +15,6 @@
 <script type="text/babel">
 const { useState, useEffect, useRef, useCallback, useMemo } = React;
 
-
 // ─── URDF Parser (supports multiple visuals per link, mesh placeholders, material names) ──
 function parseVisual(visual, materialMap) {
   let origin = { xyz: [0, 0, 0], rpy: [0, 0, 0] };
@@ -89,7 +88,7 @@ function parseURDF(xml) {
     const directChildren = Array.from(robot.children);
 
     // Build material name → color map from top-level <material> definitions
-    const materialMap = {};
+    const materialMap = Object.create(null);
     directChildren.filter((el) => el.tagName === "material").forEach((m) => {
       const mName = m.getAttribute("name");
       const colorEl = m.querySelector("color");
@@ -100,7 +99,7 @@ function parseURDF(xml) {
     });
 
     directChildren.filter((el) => el.tagName === "link").forEach((l) => {
-      const linkName = l.getAttribute("name") || "unnamed_link";
+      const linkName = l.getAttribute("name") || "";
       const visualEls = l.querySelectorAll("visual");
       const visuals = [];
 
@@ -141,12 +140,12 @@ function parseURDF(xml) {
     });
 
     directChildren.filter((el) => el.tagName === "joint").forEach((j) => {
-      const jointName = j.getAttribute("name") || "unnamed_joint";
+      const jointName = j.getAttribute("name") || "";
       const type = j.getAttribute("type") || "fixed";
       const parent = j.querySelector("parent")?.getAttribute("link") || "";
       const child = j.querySelector("child")?.getAttribute("link") || "";
       let origin = { xyz: [0, 0, 0], rpy: [0, 0, 0] };
-      let axis = [0, 0, 1];
+      let axis = [1, 0, 0];
       let limit = null;
 
       const originEl = j.querySelector("origin");
@@ -173,24 +172,88 @@ function parseURDF(xml) {
       joints.push({ name: jointName, type, parent, child, origin, axis, limit });
     });
 
-    return { name, links, joints, error: null, hasMeshes };
+    const vector = (v, count) => v.length === count && v.every(Number.isFinite);
+    const validOrigin = o => vector(o.xyz, 3) && vector(o.rpy, 3);
+    for (const link of links) {
+      for (const visual of [...link.visuals, ...link.collisions]) {
+        const g = visual.geometry;
+        if (!validOrigin(visual.origin) || !vector(visual.material.color, 4) ||
+            (g.type === "box" && (!vector(g.size, 3) || g.size.some(v => v <= 0))) ||
+            (g.radius != null && (!Number.isFinite(g.radius) || g.radius <= 0)) ||
+            (g.length != null && (!Number.isFinite(g.length) || g.length <= 0))) {
+          throw new Error(`Invalid geometry, color, or origin on link ${link.name}. Use finite numeric values.`);
+        }
+      }
+    }
+    for (const joint of joints) {
+      if (!validOrigin(joint.origin) || !vector(joint.axis, 3) || joint.axis.every(v => v === 0) ||
+          (joint.limit && (!Object.values(joint.limit).every(Number.isFinite) || joint.limit.lower > joint.limit.upper))) {
+        throw new Error(`Invalid origin, axis, or limits on joint ${joint.name}.`);
+      }
+    }
+    const error = validateModel(links, joints);
+    return { name, links, joints, error, hasMeshes };
   } catch (e) {
     return { error: e.message, links: [], joints: [], name: "" };
   }
 }
 
+function validateModel(links, joints) {
+  const names = new Set();
+  for (const link of links) {
+    if (!link.name || names.has(link.name)) return `Duplicate or empty link name: ${link.name}`;
+    names.add(link.name);
+  }
+  const jointNames = new Set(), parents = new Map(), children = new Map();
+  for (const joint of joints) {
+    if (!joint.name || jointNames.has(joint.name)) return `Duplicate or empty joint name: ${joint.name}`;
+    jointNames.add(joint.name);
+    if (!names.has(joint.parent) || !names.has(joint.child)) return `Joint ${joint.name} references a missing link.`;
+    if (joint.parent === joint.child) return `Joint ${joint.name} cannot connect a link to itself.`;
+    if (parents.has(joint.child)) return `Link ${joint.child} has more than one parent joint.`;
+    parents.set(joint.child, joint.parent);
+    if (!children.has(joint.parent)) children.set(joint.parent, []);
+    children.get(joint.parent).push(joint.child);
+  }
+  const queue = links.filter(l => !parents.has(l.name)).map(l => l.name);
+  let count = 0;
+  for (let i = 0; i < queue.length; i++) {
+    count++;
+    queue.push(...(children.get(queue[i]) || []));
+  }
+  return count === links.length ? null : "Joint graph contains a cycle.";
+}
+
 function buildTree(links, joints) {
-  const linkMap = {};
-  links.forEach((l) => (linkMap[l.name] = { ...l, children: [] }));
+  if (validateModel(links, joints)) return [];
+  const linkMap = new Map(links.map(l => [l.name, { ...l, children: [] }]));
   const childSet = new Set();
-  joints.forEach((j) => {
+  joints.forEach(j => {
     childSet.add(j.child);
-    if (linkMap[j.parent] && linkMap[j.child]) {
-      linkMap[j.parent].children.push({ joint: j, link: linkMap[j.child] });
-    }
+    linkMap.get(j.parent).children.push({ joint: j, link: linkMap.get(j.child) });
   });
-  const roots = links.filter((l) => !childSet.has(l.name)).map((l) => linkMap[l.name]);
-  return roots.length > 0 ? roots : links.length > 0 ? [linkMap[links[0].name]] : [];
+  return links.filter(l => !childSet.has(l.name)).map(l => linkMap.get(l.name));
+}
+
+function originQuaternion(rpy) {
+  return new THREE.Quaternion().setFromEuler(new THREE.Euler(...rpy, "ZYX"));
+}
+
+function applyJointTransform(childGroup, origin, type, axis, value) {
+  const rotation = originQuaternion(origin.rpy);
+  childGroup.position.set(...origin.xyz);
+  const direction = new THREE.Vector3(...axis).normalize();
+  if (type === "prismatic") childGroup.position.add(direction.multiplyScalar(value).applyQuaternion(rotation));
+  if (type === "revolute" || type === "continuous") rotation.multiply(new THREE.Quaternion().setFromAxisAngle(direction, value));
+  childGroup.quaternion.copy(rotation);
+}
+
+function jointRange(joint) {
+  return joint.type === "continuous" ? [-Math.PI, Math.PI] : [joint.limit?.lower ?? -Math.PI, joint.limit?.upper ?? Math.PI];
+}
+
+function escapeXML(value) {
+  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 const DEFAULT_URDF = `<?xml version="1.0"?>
@@ -1212,7 +1275,7 @@ function TreeNode({ node, depth = 0, selectedLink, onSelectLink }) {
         onClick={() => onSelectLink(node.name)}
         style={{
           display: "flex", alignItems: "center", gap: 6, padding: "5px 8px",
-          paddingLeft: 12 + depth * 16, cursor: "pointer",
+          paddingLeft: 12 + Math.min(depth, 6) * 12, cursor: "pointer",
           background: selectedLink === node.name ? "rgba(56,189,248,0.12)" : "transparent",
           borderLeft: selectedLink === node.name ? "2px solid #38bdf8" : "2px solid transparent",
           fontSize: 12, fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
@@ -1228,19 +1291,19 @@ function TreeNode({ node, depth = 0, selectedLink, onSelectLink }) {
           </span>
         ) : <span style={{ width: 10 }} />}
         <span style={{ color: visualCount > 0 ? "#38bdf8" : "#334155", fontSize: 10 }}>■</span>
-        <span style={{ flex: 1 }}>{node.name}</span>
+        <span title={node.name} style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{node.name}</span>
         {visualCount > 1 && (
-          <span style={{ fontSize: 9, color: "#475569", background: "#1e293b", borderRadius: 3, padding: "0 4px" }}>×{visualCount}</span>
+          <span style={{ fontSize: 9, color: "#8392a5", background: "#1e293b", borderRadius: 3, padding: "0 4px" }}>×{visualCount}</span>
         )}
         {visualCount === 1 && (
-          <span style={{ fontSize: 9, color: "#475569", textTransform: "uppercase" }}>{node.visuals[0].geometry?.type}</span>
+          <span style={{ fontSize: 9, color: "#8392a5", textTransform: "uppercase" }}>{node.visuals[0].geometry?.type}</span>
         )}
       </div>
       {expanded && hasChildren && node.children.map((ch, i) => (
         <div key={i}>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "3px 8px", paddingLeft: 22 + depth * 16, fontSize: 11, fontFamily: "'JetBrains Mono', 'Fira Code', monospace", color: "#64748b" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "3px 8px", paddingLeft: 22 + Math.min(depth, 6) * 12, fontSize: 11, fontFamily: "'JetBrains Mono', 'Fira Code', monospace", color: "#64748b" }}>
             <span style={{ color: JOINT_COLORS[ch.joint.type] || "#6b7280", fontSize: 12 }}>{JOINT_ICONS[ch.joint.type] || "○"}</span>
-            <span style={{ color: "#78716c" }}>{ch.joint.name}</span>
+            <span title={ch.joint.name} style={{ color: "#94a3b8", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{ch.joint.name}</span>
             <span style={{ fontSize: 9, padding: "1px 5px", borderRadius: 3, background: (JOINT_COLORS[ch.joint.type] || "#6b7280") + "22", color: JOINT_COLORS[ch.joint.type] }}>{ch.joint.type}</span>
           </div>
           <TreeNode node={ch.link} depth={depth + 1} selectedLink={selectedLink} onSelectLink={onSelectLink} />
@@ -1251,7 +1314,7 @@ function TreeNode({ node, depth = 0, selectedLink, onSelectLink }) {
 }
 
 
-function Viewport({ parsedData, selectedLink, onSelectLink, jointValues, displayOpts, activeJoint }) {
+function Viewport({ parsedData, selectedLink, onSelectLink, jointValues, displayOpts, activeJoint, fitRequest }) {
   const containerRef = useRef(null);
   const sceneRef = useRef(null);
   const rendererRef = useRef(null);
@@ -1263,6 +1326,7 @@ function Viewport({ parsedData, selectedLink, onSelectLink, jointValues, display
   const orbitRef = useRef({ theta: Math.PI / 4, phi: Math.PI / 3, distance: 4, target: new THREE.Vector3(0, 0.8, 0) });
   const jointDataRef = useRef([]);
   const markerGroupRef = useRef(null);
+  const fittedRef = useRef(false);
 
   const setupScene = useCallback(() => {
     if (!containerRef.current) return;
@@ -1342,7 +1406,7 @@ function Viewport({ parsedData, selectedLink, onSelectLink, jointValues, display
     const { links, joints } = parsedData;
     if (!links.length) return;
 
-    const linkGroups = {};
+    const linkGroups = Object.create(null);
     links.forEach((l) => {
       const group = new THREE.Group();
       group.name = l.name;
@@ -1377,7 +1441,7 @@ function Viewport({ parsedData, selectedLink, onSelectLink, jointValues, display
             mesh.userData.linkName = l.name;
             if (vis.origin) {
               mesh.position.set(vis.origin.xyz[0], vis.origin.xyz[1], vis.origin.xyz[2]);
-              mesh.rotation.set(vis.origin.rpy[0], vis.origin.rpy[1], vis.origin.rpy[2], "XYZ");
+              mesh.rotation.set(vis.origin.rpy[0], vis.origin.rpy[1], vis.origin.rpy[2], "ZYX");
             }
             visualGroup.add(mesh);
             // Outer glow ring
@@ -1401,7 +1465,7 @@ function Viewport({ parsedData, selectedLink, onSelectLink, jointValues, display
             mesh.userData.linkName = l.name;
             if (vis.origin) {
               mesh.position.set(vis.origin.xyz[0], vis.origin.xyz[1], vis.origin.xyz[2]);
-              mesh.rotation.set(vis.origin.rpy[0], vis.origin.rpy[1], vis.origin.rpy[2], "XYZ");
+              mesh.rotation.set(vis.origin.rpy[0], vis.origin.rpy[1], vis.origin.rpy[2], "ZYX");
             }
             visualGroup.add(mesh);
             const wire = new THREE.LineSegments(
@@ -1439,7 +1503,7 @@ function Viewport({ parsedData, selectedLink, onSelectLink, jointValues, display
           const mesh = new THREE.Mesh(geom, mat);
           if (col.origin) {
             mesh.position.set(col.origin.xyz[0], col.origin.xyz[1], col.origin.xyz[2]);
-            mesh.rotation.set(col.origin.rpy[0], col.origin.rpy[1], col.origin.rpy[2], "XYZ");
+            mesh.rotation.set(col.origin.rpy[0], col.origin.rpy[1], col.origin.rpy[2], "ZYX");
           }
           collisionGroup.add(mesh);
           const wire = new THREE.LineSegments(
@@ -1475,7 +1539,7 @@ function Viewport({ parsedData, selectedLink, onSelectLink, jointValues, display
       if (parentGroup && childGroup) {
         // Set base transform (will be updated by updateJointTransforms)
         childGroup.position.set(j.origin.xyz[0], j.origin.xyz[1], j.origin.xyz[2]);
-        childGroup.quaternion.setFromEuler(new THREE.Euler(j.origin.rpy[0], j.origin.rpy[1], j.origin.rpy[2], "XYZ"));
+        childGroup.quaternion.setFromEuler(new THREE.Euler(j.origin.rpy[0], j.origin.rpy[1], j.origin.rpy[2], "ZYX"));
         parentGroup.add(childGroup);
 
         // Store joint metadata for cheap transform updates
@@ -1523,11 +1587,14 @@ function Viewport({ parsedData, selectedLink, onSelectLink, jointValues, display
     markerGroupRef.current = mGroup;
 
     links.forEach((l) => { if (!childSet.has(l.name)) robotGroup.add(linkGroups[l.name]); });
+    robotGroup.traverse(c => {
+      if (c.material) c.material.userData.baseOpacity = c.material.opacity;
+    });
     scene.add(robotGroup);
     robotGroupRef.current = robotGroup;
     meshMapRef.current = linkGroups;
 
-    // Auto-fit camera to model + ground the robot
+    // Ground the robot; auto-fit only the first model.
     robotGroup.updateMatrixWorld(true);
     const bbox = new THREE.Box3().setFromObject(robotGroup);
     if (!bbox.isEmpty()) {
@@ -1540,10 +1607,13 @@ function Viewport({ parsedData, selectedLink, onSelectLink, jointValues, display
       const size = new THREE.Vector3();
       bbox.getCenter(center);
       bbox.getSize(size);
-      orbitRef.current.target.copy(center);
-      orbitRef.current.distance = Math.max(Math.max(size.x, size.y, size.z) * 2.5, 1.5);
+      if (!fittedRef.current) {
+        orbitRef.current.target.copy(center);
+        orbitRef.current.distance = Math.max(Math.max(size.x, size.y, size.z) * 2.5, 1.5);
+        fittedRef.current = true;
+      }
     }
-  }, [parsedData]); // ← NO jointValues here
+  }, [parsedData]);
 
   // Update joint transforms + markers — cheap, runs on every slider change
   const updateJointTransforms = useCallback(() => {
@@ -1554,16 +1624,7 @@ function Viewport({ parsedData, selectedLink, onSelectLink, jointValues, display
       const { childGroup, origin, type, axis, name } = jd;
       const jVal = jointValues?.[name] ?? 0;
 
-      childGroup.position.set(origin.xyz[0], origin.xyz[1], origin.xyz[2]);
-      const baseQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(origin.rpy[0], origin.rpy[1], origin.rpy[2], "XYZ"));
-
-      if (jVal !== 0 && (type === "revolute" || type === "continuous")) {
-        baseQuat.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(...axis).normalize(), jVal));
-      }
-      if (jVal !== 0 && type === "prismatic") {
-        childGroup.position.add(new THREE.Vector3(...axis).normalize().multiplyScalar(jVal));
-      }
-      childGroup.quaternion.copy(baseQuat);
+      applyJointTransform(childGroup, origin, type, axis, jVal);
     });
 
     // Rebuild markers (lightweight — just torus, lines, cones)
@@ -1597,7 +1658,7 @@ function Viewport({ parsedData, selectedLink, onSelectLink, jointValues, display
       if (childGroup.parent) childGroup.parent.getWorldQuaternion(parentWQ);
       const robotWQ = new THREE.Quaternion();
       robotGroupRef.current.getWorldQuaternion(robotWQ);
-      mg.quaternion.copy(robotWQ.clone().invert().multiply(parentWQ));
+      mg.quaternion.copy(robotWQ.clone().invert().multiply(parentWQ).multiply(originQuaternion(jd.origin.rpy)));
 
       if (type === "revolute" || type === "continuous") {
         const ringRadius = 0.06;
@@ -1683,7 +1744,25 @@ function Viewport({ parsedData, selectedLink, onSelectLink, jointValues, display
 
       mGroup.add(mg);
     });
-  }, [jointValues, activeJoint]);
+  }, [jointValues, activeJoint, parsedData]);
+
+  // Setup scene once
+  useEffect(() => {
+    setupScene();
+    return () => {
+      if (frameRef.current) cancelAnimationFrame(frameRef.current);
+      if (rendererRef.current && containerRef.current) {
+        try { containerRef.current.removeChild(rendererRef.current.domElement); } catch (_) {}
+        rendererRef.current.dispose();
+      }
+    };
+  }, [setupScene]);
+
+  // Build meshes when URDF changes
+  useEffect(() => { buildRobotMeshes(); }, [buildRobotMeshes]);
+
+  // Apply the current pose after a rebuild as well as on slider changes.
+  useEffect(() => { updateJointTransforms(); }, [updateJointTransforms]);
 
   // Apply display options (visibility & opacity)
   useEffect(() => {
@@ -1704,51 +1783,29 @@ function Viewport({ parsedData, selectedLink, onSelectLink, jointValues, display
         }
       });
     });
-  }, [displayOpts]);
-
-  // Store base opacity on first build
-  useEffect(() => {
-    Object.values(meshMapRef.current).forEach((group) => {
-      group.traverse((child) => {
-        if (child.isMesh && child.material && child.parent?.userData?.role === "visual") {
-          if (child.material.userData == null) child.material.userData = {};
-          if (child.material.userData.baseOpacity == null) {
-            child.material.userData.baseOpacity = child.material.opacity ?? 1;
-          }
-        }
-      });
-    });
-  }, [parsedData]);
+  }, [displayOpts, parsedData]);
 
   // Highlight selected link
   useEffect(() => {
     Object.entries(meshMapRef.current).forEach(([name, group]) => {
-      group.traverse((c) => {
+      group.children.filter(c => c.userData.role === "visual").forEach(visual => visual.traverse((c) => {
         if (c.isMesh && c.material && c.material.emissive) {
           c.material.emissive = name === selectedLink ? new THREE.Color(0x38bdf8) : new THREE.Color(0x000000);
           c.material.emissiveIntensity = name === selectedLink ? 0.2 : 0;
         }
-      });
+      }));
     });
-  }, [selectedLink]);
+  }, [selectedLink, parsedData]);
 
-  // Setup scene once
+
   useEffect(() => {
-    setupScene();
-    return () => {
-      if (frameRef.current) cancelAnimationFrame(frameRef.current);
-      if (rendererRef.current && containerRef.current) {
-        try { containerRef.current.removeChild(rendererRef.current.domElement); } catch (_) {}
-        rendererRef.current.dispose();
-      }
-    };
-  }, [setupScene]);
-
-  // Build meshes when URDF changes
-  useEffect(() => { buildRobotMeshes(); }, [buildRobotMeshes]);
-
-  // Update transforms when joint values change (cheap — no geometry rebuild)
-  useEffect(() => { updateJointTransforms(); }, [updateJointTransforms]);
+    if (!robotGroupRef.current) return;
+    const box = new THREE.Box3().setFromObject(robotGroupRef.current);
+    if (box.isEmpty()) return;
+    box.getCenter(orbitRef.current.target);
+    const size = box.getSize(new THREE.Vector3());
+    orbitRef.current.distance = Math.max(size.x, size.y, size.z, 0.6) * 2.5;
+  }, [fitRequest]);
 
   // Render loop
   useEffect(() => {
@@ -1917,20 +1974,20 @@ function CodeEditor({ code, onChange }) {
 
   return (
     <div style={{ display: "flex", height: "100%", background: "#0b0e14", fontFamily: "'JetBrains Mono', 'Fira Code', monospace" }}>
-      <div ref={lineCountRef} style={{ width: 44, padding: "12px 8px 12px 0", textAlign: "right", fontSize: 11, lineHeight: "18px", color: "#334155", userSelect: "none", overflow: "hidden", borderRight: "1px solid #1e293b", flexShrink: 0 }}>
+      <div ref={lineCountRef} style={{ width: 44, padding: "12px 8px 12px 0", textAlign: "right", fontSize: 11, lineHeight: "18px", color: "#6b8096", userSelect: "none", overflow: "hidden", borderRight: "1px solid #1e293b", flexShrink: 0 }}>
         {Array.from({ length: lineCount }, (_, i) => <div key={i}>{i + 1}</div>)}
       </div>
       <div style={{ flex: 1, position: "relative", overflow: "hidden" }}>
         <pre ref={highlightRef} aria-hidden="true" dangerouslySetInnerHTML={{ __html: highlighted + "\n" }}
           style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, margin: 0, padding: "12px", fontSize: 12, lineHeight: "18px", fontFamily: "inherit", whiteSpace: "pre", overflowWrap: "normal", overflow: "auto", color: "#cbd5e1", pointerEvents: "none", tabSize: 2 }} />
-        <textarea ref={textareaRef} value={code} onChange={(e) => onChange(e.target.value)} onScroll={syncScroll} spellCheck={false}
+        <textarea aria-label="URDF source" ref={textareaRef} value={code} onChange={(e) => onChange(e.target.value)} onScroll={syncScroll} spellCheck={false}
           style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%", background: "transparent", color: "transparent", caretColor: "#e2e8f0", border: "none", outline: "none", resize: "none", padding: "12px", fontSize: 12, lineHeight: "18px", fontFamily: "inherit", tabSize: 2, whiteSpace: "pre", overflowWrap: "normal", overflow: "auto", zIndex: 1 }} />
       </div>
     </div>
   );
 }
 
-function AddLinkDialog({ onAdd, onClose }) {
+function AddLinkDialog({ links, onAdd, onClose }) {
   const [name, setName] = useState("");
   const [shape, setShape] = useState("box");
   const [sx, setSx] = useState("0.1"); const [sy, setSy] = useState("0.1"); const [sz, setSz] = useState("0.1");
@@ -1938,13 +1995,13 @@ function AddLinkDialog({ onAdd, onClose }) {
   const [color, setColor] = useState("#5588bb");
 
   const generate = () => {
-    if (!name.trim()) return;
+    if (!name.trim() || links.some(l => l.name === name.trim())) return;
     const c = [parseInt(color.slice(1, 3), 16) / 255, parseInt(color.slice(3, 5), 16) / 255, parseInt(color.slice(5, 7), 16) / 255];
     let geom = "";
     if (shape === "box") geom = '<box size="' + sx + " " + sy + " " + sz + '"/>';
     else if (shape === "cylinder") geom = '<cylinder radius="' + radius + '" length="' + length + '"/>';
     else if (shape === "sphere") geom = '<sphere radius="' + radius + '"/>';
-    const xml = '\n  <link name="' + name.trim() + '">\n    <visual>\n      <geometry>\n        ' + geom + '\n      </geometry>\n      <material name="mat_' + name.trim() + '">\n        <color rgba="' + c[0].toFixed(2) + " " + c[1].toFixed(2) + " " + c[2].toFixed(2) + ' 1"/>\n      </material>\n    </visual>\n  </link>';
+    const xml = '\n  <link name="' + escapeXML(name.trim()) + '">\n    <visual>\n      <geometry>\n        ' + geom + '\n      </geometry>\n      <material name="mat_' + escapeXML(name.trim()) + '">\n        <color rgba="' + c[0].toFixed(2) + " " + c[1].toFixed(2) + " " + c[2].toFixed(2) + ' 1"/>\n      </material>\n    </visual>\n  </link>';
     onAdd(xml);
   };
 
@@ -1978,29 +2035,31 @@ function AddLinkDialog({ onAdd, onClose }) {
           </div>
         )}
         <div style={{ marginBottom: 16 }}><div style={labelStyle}>Color</div><input type="color" value={color} onChange={(e) => setColor(e.target.value)} style={{ width: 40, height: 28, border: "1px solid #1e293b", background: "transparent", cursor: "pointer", borderRadius: 4 }} /></div>
+        {links.some(l => l.name === name.trim()) && <p role="alert" style={{ color: "#fbbf24", fontSize: 12 }}>A link with this name already exists.</p>}
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
           <button onClick={onClose} style={{ padding: "6px 16px", background: "#1e293b", border: "none", borderRadius: 4, color: "#94a3b8", cursor: "pointer", fontSize: 12 }}>Cancel</button>
-          <button onClick={generate} style={{ padding: "6px 16px", background: "#1e3a5f", border: "1px solid #38bdf8", borderRadius: 4, color: "#38bdf8", cursor: "pointer", fontSize: 12 }}>Add</button>
+          <button disabled={!name.trim() || links.some(l => l.name === name.trim())} onClick={generate} style={{ padding: "6px 16px", background: "#1e3a5f", border: "1px solid #38bdf8", borderRadius: 4, color: "#38bdf8", cursor: "pointer", fontSize: 12 }}>Add</button>
         </div>
       </div>
     </div>
   );
 }
 
-function AddJointDialog({ links, onAdd, onClose }) {
+function AddJointDialog({ links, joints, onAdd, onClose }) {
   const [name, setName] = useState(""); const [type, setType] = useState("fixed");
   const [parent, setParent] = useState(links[0]?.name || ""); const [child, setChild] = useState(links[1]?.name || links[0]?.name || "");
   const [ox, setOx] = useState("0"); const [oy, setOy] = useState("0"); const [oz, setOz] = useState("0.1");
   const [ax, setAx] = useState("0"); const [ay, setAy] = useState("0"); const [az, setAz] = useState("1");
 
+  const validationError = !name.trim() ? "Enter a joint name." : validateModel(links, [...joints, { name: name.trim(), parent, child }]);
   const generate = () => {
-    if (!name.trim() || !parent || !child) return;
+    if (validationError) return;
     let extra = "";
     if (type !== "fixed") {
       extra = '\n    <axis xyz="' + ax + " " + ay + " " + az + '"/>';
       if (type === "revolute" || type === "prismatic") extra += '\n    <limit lower="-1.57" upper="1.57" effort="10" velocity="1.0"/>';
     }
-    const xml = '\n  <joint name="' + name.trim() + '" type="' + type + '">\n    <parent link="' + parent + '"/>\n    <child link="' + child + '"/>\n    <origin xyz="' + ox + " " + oy + " " + oz + '" rpy="0 0 0"/>' + extra + '\n  </joint>';
+    const xml = '\n  <joint name="' + escapeXML(name.trim()) + '" type="' + type + '">\n    <parent link="' + escapeXML(parent) + '"/>\n    <child link="' + escapeXML(child) + '"/>\n    <origin xyz="' + ox + " " + oy + " " + oz + '" rpy="0 0 0"/>' + extra + '\n  </joint>';
     onAdd(xml);
   };
 
@@ -2025,9 +2084,10 @@ function AddJointDialog({ links, onAdd, onClose }) {
         </div>
         <div style={{ marginBottom: 12 }}><div style={labelStyle}>Origin XYZ</div><div style={{ display: "flex", gap: 8 }}>{[[ox, setOx], [oy, setOy], [oz, setOz]].map(([v, set], i) => <input key={i} value={v} onChange={(e) => set(e.target.value)} style={{ ...inputStyle, flex: 1 }} />)}</div></div>
         {type !== "fixed" && <div style={{ marginBottom: 12 }}><div style={labelStyle}>Axis XYZ</div><div style={{ display: "flex", gap: 8 }}>{[[ax, setAx], [ay, setAy], [az, setAz]].map(([v, set], i) => <input key={i} value={v} onChange={(e) => set(e.target.value)} style={{ ...inputStyle, flex: 1 }} />)}</div></div>}
+        {validationError && <p role="status" style={{ color: "#fbbf24", fontSize: 12, marginBottom: 12 }}>{validationError}</p>}
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
           <button onClick={onClose} style={{ padding: "6px 16px", background: "#1e293b", border: "none", borderRadius: 4, color: "#94a3b8", cursor: "pointer", fontSize: 12 }}>Cancel</button>
-          <button onClick={generate} style={{ padding: "6px 16px", background: "#1e3a5f", border: "1px solid #38bdf8", borderRadius: 4, color: "#38bdf8", cursor: "pointer", fontSize: 12 }}>Add</button>
+          <button disabled={!!validationError} onClick={generate} style={{ padding: "6px 16px", background: "#1e3a5f", border: "1px solid #38bdf8", borderRadius: 4, color: "#38bdf8", cursor: "pointer", fontSize: 12 }}>Add</button>
         </div>
       </div>
     </div>
@@ -2046,7 +2106,7 @@ function ConnectionGraph({ parsedData, selectedLink, onSelectLink }) {
     const { links, joints } = parsedData;
     if (!links.length) return { nodes: [], edges: [] };
 
-    const childMap = {};
+    const childMap = Object.create(null);
     joints.forEach((j) => {
       if (!childMap[j.parent]) childMap[j.parent] = [];
       childMap[j.parent].push({ joint: j, child: j.child });
@@ -2056,7 +2116,7 @@ function ConnectionGraph({ parsedData, selectedLink, onSelectLink }) {
     const roots = links.filter((l) => !childSet.has(l.name)).map((l) => l.name);
     if (roots.length === 0 && links.length > 0) roots.push(links[0].name);
 
-    const nodePos = {};
+    const nodePos = Object.create(null);
     const depthCounts = {};
     const queue = roots.map((r) => ({ name: r, depth: 0 }));
     const visited = new Set();
@@ -2092,7 +2152,7 @@ function ConnectionGraph({ parsedData, selectedLink, onSelectLink }) {
       });
     }
 
-    const nm = {};
+    const nm = Object.create(null);
     nodes.forEach((n) => (nm[n.name] = n));
     const edges = [];
     joints.forEach((j) => {
@@ -2179,11 +2239,42 @@ function ConnectionGraph({ parsedData, selectedLink, onSelectLink }) {
         </g>
       </svg>
       {layout.nodes.length === 0 && (
-        <div style={{ position: "absolute", top: "50%", left: "50%", transform: "translate(-50%,-50%)", fontSize: 11, color: "#475569" }}>No links</div>
+        <div style={{ position: "absolute", top: "50%", left: "50%", transform: "translate(-50%,-50%)", fontSize: 11, color: "#8392a5" }}>No links</div>
       )}
     </div>
   );
 }
+
+const APP_CSS = `
+.urdflex { --accent: #5eead4; color-scheme: dark; }
+.urdflex * { box-sizing: border-box; }
+.urdflex button, .urdflex input, .urdflex select { font: inherit; }
+.urdflex button { transition: background .15s, border-color .15s, color .15s; }
+.urdflex button:disabled { opacity: .4; cursor: not-allowed !important; }
+.urdflex button:focus-visible, .urdflex input:focus-visible, .urdflex textarea:focus-visible, .urdflex [tabindex]:focus-visible { outline: 2px solid var(--accent) !important; outline-offset: -2px; }
+.urdflex ::-webkit-scrollbar { width: 7px; height: 7px; }
+.urdflex ::-webkit-scrollbar-thumb { background: #334155; border-radius: 8px; }
+.app-header { height: 64px; flex-shrink: 0; padding: 0 22px; display: flex; align-items: center; gap: 16px; background: #111923; border-bottom: 1px solid #273443; }
+.brand-mark { background: #5eead4; color: #102525; width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; font-size: 22px; font-weight: 700; }
+.brand-title { font-size: 17px; font-weight: 700; letter-spacing: -.5px; }
+.brand-subtitle { margin-top: 3px; font-size: 10px; color: #94a3b8; letter-spacing: 1.5px; text-transform: uppercase; }
+.header-file { border-left: 1px solid #334155; padding-left: 20px; color: #cbd5e1; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-action { border: 1px solid #364556; background: #1b2836; color: #e2e8f0; border-radius: 7px; padding: 8px 13px; cursor: pointer; font-size: 12px !important; white-space: nowrap; }
+.app-action:hover { background: #293b4d; border-color: #5eead4; }
+.app-action.primary { background: #5eead4; color: #102525; border-color: #5eead4; font-weight: 600; }
+.workspace { display: flex; flex: 1; min-height: 0; overflow: hidden; }
+.status-bar { min-height: 30px; display: flex; align-items: center; gap: 12px; padding: 6px 16px; border-top: 1px solid #273443; background: #111923; color: #94a3b8; font-size: 11px; }
+.status-dot { width: 6px; height: 6px; border-radius: 50%; background: #5eead4; flex-shrink: 0; }
+.viewport-heading { position: absolute; top: 18px; left: 20px; pointer-events: none; }
+.viewport-heading strong { display: block; font-size: 12px; letter-spacing: 1.5px; text-transform: uppercase; color: #cbd5e1; }
+.viewport-heading span { display: block; margin-top: 7px; font-size: 11px; color: #94a3b8; }
+.display-toolbar { position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; background: #16212fee; box-shadow: 0 8px 30px #0005; border: 1px solid #364556; border-radius: 10px; padding: 9px 12px; font-size: 11px; z-index: 10; white-space: nowrap; }
+.display-toggle { background: transparent; color: #94a3b8; border: 1px solid transparent; padding: 6px 8px; border-radius: 5px; cursor: pointer; }
+.display-toggle[aria-pressed=true] { background: #24443f; border-color: #39776c; color: #99f6e4; }
+@media (max-width: 1100px) { .structure-panel { width: 230px !important; } .source-panel { width: 300px !important; } .display-toolbar { gap: 3px; padding: 6px; } .display-toggle { padding: 5px; } .header-file { display: none; } }
+@media (max-width: 800px) { .workspace { flex-wrap: wrap; overflow: auto; } .structure-panel { width: 210px !important; height: 55vh; } .viewport-panel { min-width: calc(100% - 214px) !important; height: 55vh; } .source-panel { width: 100% !important; height: 65vh; } .resize-handle { display: none; } .app-header { padding: 0 12px; gap: 10px; } .brand-subtitle { display: none; } .display-toolbar { flex-wrap: wrap; justify-content: center; width: max-content; max-width: 95%; } }
+@media (max-width: 560px) { .structure-panel { width: 100% !important; height: 30vh; } .viewport-panel { width: 100%; min-width: 100% !important; height: 60vh; flex: auto !important; } .app-header { gap: 8px; } .brand-mark { display: none; } .app-action { padding: 8px; } .brand-title { font-size: 15px; } .status-bar { font-size: 10px; gap: 6px; } }
+`;
 
 // ─── Main App (3-column: left panel | viewport | graph + code) ─
 function URDFEditor() {
@@ -2198,6 +2289,10 @@ function URDFEditor() {
     e.target.value = "";
   };
   const [parsedData, setParsedData] = useState(null);
+  const [parseError, setParseError] = useState(null);
+  const [pending, setPending] = useState(true);
+  const [fitRequest, setFitRequest] = useState(0);
+  const signatureRef = useRef("");
   const [selectedLink, setSelectedLink] = useState(null);
   const [tree, setTree] = useState([]);
   const [jointValues, setJointValues] = useState({});
@@ -2217,9 +2312,19 @@ function URDFEditor() {
   const setOpacity = (v) => setDisplayOpts((o) => ({ ...o, modelOpacity: v }));
 
   useEffect(() => {
-    const parsed = parseURDF(code);
-    setParsedData(parsed);
-    if (!parsed.error) setTree(buildTree(parsed.links, parsed.joints));
+    setPending(true);
+    const timer = setTimeout(() => {
+      const parsed = parseURDF(code);
+      setParseError(parsed.error);
+      setPending(false);
+      if (parsed.error) return;
+      const signature = JSON.stringify(parsed);
+      if (signature === signatureRef.current) return;
+      signatureRef.current = signature;
+      setParsedData(parsed);
+      setTree(buildTree(parsed.links, parsed.joints));
+    }, 250);
+    return () => clearTimeout(timer);
   }, [code]);
 
   useEffect(() => {
@@ -2251,21 +2356,38 @@ function URDFEditor() {
   const startDrag = (ref) => () => { ref.current = true; document.body.style.cursor = "col-resize"; document.body.style.userSelect = "none"; };
   const startDragV = () => { isDragG.current = true; document.body.style.cursor = "row-resize"; document.body.style.userSelect = "none"; };
 
-  return (
-    <div style={{ width: "100vw", height: "100vh", display: "flex", background: "#0b0e14", color: "#e2e8f0", fontFamily: "'JetBrains Mono', 'Fira Code', 'SF Mono', monospace", overflow: "hidden", position: "relative" }}>
-      <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600&display=swap" rel="stylesheet" />
-      {showAddLink && <AddLinkDialog onAdd={addSnippet} onClose={() => setShowAddLink(false)} />}
-      {showAddJoint && parsedData && <AddJointDialog links={parsedData.links} onAdd={addSnippet} onClose={() => setShowAddJoint(false)} />}
+  const saveFile = () => {
+    const url = URL.createObjectURL(new Blob([code], { type: "text/xml" }));
+    const a = document.createElement("a");
+    a.href = url; a.download = (parsedData?.name || "robot") + ".urdf"; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
+  return (
+    <div className="urdflex" style={{ width: "100vw", height: "100vh", display: "flex", flexDirection: "column", background: "#0b0e14", color: "#e2e8f0", fontFamily: "Inter, system-ui, sans-serif", overflow: "hidden", position: "relative" }}>
+      <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600&display=swap" rel="stylesheet" />
+      {showAddLink && <AddLinkDialog links={parsedData?.links || []} onAdd={addSnippet} onClose={() => setShowAddLink(false)} />}
+      {showAddJoint && parsedData && <AddJointDialog links={parsedData.links} joints={parsedData.joints} onAdd={addSnippet} onClose={() => setShowAddJoint(false)} />}
+
+      <style>{APP_CSS}</style>
+      <header className="app-header">
+        <div className="brand-mark" aria-hidden="true">⌘</div>
+        <div><div className="brand-title">URDFlex</div><div className="brand-subtitle">Robot workspace</div></div>
+        <div className="header-file">{parsedData?.name || "Untitled robot"}.urdf</div>
+        <div style={{ flex: 1 }} />
+        <button className="app-action" onClick={() => fileInputRef.current?.click()}>Open URDF</button>
+        <button className="app-action primary" onClick={saveFile}>Export URDF ↓</button>
+      </header>
+      <main className="workspace">
       {/* ═══ LEFT PANEL ═══ */}
-      <div style={{ width: leftWidth, flexShrink: 0, display: "flex", flexDirection: "column", borderRight: "1px solid #1e293b", background: "#0f1219" }}>
+      <div className="structure-panel" style={{ width: leftWidth, flexShrink: 0, display: "flex", flexDirection: "column", borderRight: "1px solid #1e293b", background: "#0f1219" }}>
         <div style={{ padding: "14px 16px 10px", borderBottom: "1px solid #1e293b" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-            <span style={{ fontSize: 16 }}>⚙</span>
-            <span style={{ fontSize: 13, fontWeight: 600, letterSpacing: 0.5 }}>URDFlex</span>
+            <span style={{ color: "#5eead4", fontSize: 13 }}>◇</span>
+            <span style={{ fontSize: 12, fontWeight: 600, letterSpacing: 1 }}>MODEL EXPLORER</span>
           </div>
           {parsedData && !parsedData.error && <div style={{ fontSize: 11, color: "#64748b" }}>{parsedData.name} — {parsedData.links.length} links, {parsedData.joints.length} joints</div>}
-          {parsedData?.error && <div style={{ fontSize: 11, color: "#ef4444", marginTop: 4, lineHeight: 1.3 }}>⚠ {parsedData.error.slice(0, 120)}</div>}
+          {parseError && <div role="alert" style={{ maxHeight: 110, overflow: "auto", overflowWrap: "anywhere", fontSize: 11, color: "#ef4444", marginTop: 4, lineHeight: 1.3 }}>⚠ {parseError} — showing last valid preview</div>}
           {parsedData?.hasMeshes && <div style={{ fontSize: 10, color: "#f59e0b", marginTop: 4, lineHeight: 1.3, background: "#78350f22", padding: "4px 6px", borderRadius: 3 }}>⚠ STL meshes shown as skeleton — kinematics & joints fully functional</div>}
         </div>
 
@@ -2279,26 +2401,26 @@ function URDFEditor() {
           {activeTab === "tree" && (
             <div style={{ paddingTop: 4 }}>
               {tree.map((root, i) => <TreeNode key={i} node={root} selectedLink={selectedLink} onSelectLink={setSelectedLink} />)}
-              {tree.length === 0 && <div style={{ padding: 16, fontSize: 11, color: "#475569", textAlign: "center" }}>No links defined</div>}
+              {tree.length === 0 && <div style={{ padding: 16, fontSize: 11, color: "#8392a5", textAlign: "center" }}>No links defined</div>}
             </div>
           )}
           {activeTab === "joints" && (
             <div style={{ padding: 8 }}>
-              {movableJoints.length === 0 && <div style={{ padding: 16, fontSize: 11, color: "#475569", textAlign: "center" }}>No movable joints</div>}
+              {movableJoints.length === 0 && <div style={{ padding: 16, fontSize: 11, color: "#8392a5", textAlign: "center" }}>No movable joints</div>}
               {movableJoints.map((j) => {
-                const min = j.limit?.lower ?? -Math.PI; const max = j.limit?.upper ?? Math.PI; const val = jointValues[j.name] ?? 0;
+                const [min, max] = jointRange(j); const val = jointValues[j.name] ?? 0;
                 return (
                   <div key={j.name} style={{ marginBottom: 12, padding: "8px", background: "#0b0e14", borderRadius: 4 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
                       <span style={{ color: JOINT_COLORS[j.type], fontSize: 12 }}>{JOINT_ICONS[j.type]}</span>
                       <span style={{ fontSize: 11, color: "#94a3b8", flex: 1 }}>{j.name}</span>
-                      <span style={{ fontSize: 10, color: "#475569", fontVariantNumeric: "tabular-nums" }}>{val.toFixed(2)}</span>
+                      <span style={{ fontSize: 10, color: "#8392a5", fontVariantNumeric: "tabular-nums" }}>{val.toFixed(2)}</span>
                     </div>
-                    <input type="range" min={min} max={max} step={0.01} value={val}
+                    <input aria-label={`${j.name} position`} type="range" min={min} max={max} step={0.01} value={val}
                       onInput={(e) => { setActiveJoint(j.name); clearTimeout(activeJointTimer.current); }}
                       onChange={(e) => { setJointValues({ ...jointValues, [j.name]: parseFloat(e.target.value) }); setActiveJoint(j.name); clearTimeout(activeJointTimer.current); activeJointTimer.current = setTimeout(() => setActiveJoint(null), 1500); }}
                       style={{ width: "100%", accentColor: JOINT_COLORS[j.type] }} />
-                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9, color: "#334155", marginTop: 2 }}><span>{min.toFixed(2)}</span><span>{max.toFixed(2)}</span></div>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9, color: "#6b8096", marginTop: 2 }}><span>{min.toFixed(2)}</span><span>{max.toFixed(2)}</span></div>
                   </div>
                 );
               })}
@@ -2321,20 +2443,20 @@ function URDFEditor() {
                     </div>
                   ))}
                 </div>
-              ) : <div style={{ fontSize: 11, color: "#475569", marginBottom: 12 }}>No visual geometry (virtual link)</div>}
+              ) : <div style={{ fontSize: 11, color: "#8392a5", marginBottom: 12 }}>No visual geometry (virtual link)</div>}
               {selectedJoints.length > 0 && (
                 <div>
                   <div style={{ fontSize: 10, color: "#64748b", textTransform: "uppercase", letterSpacing: 1, marginBottom: 6 }}>Connected Joints</div>
                   {selectedJoints.map((j) => (
                     <div key={j.name} style={{ fontSize: 11, color: "#94a3b8", padding: 6, marginBottom: 4, background: "#0b0e14", borderRadius: 4, display: "flex", alignItems: "center", gap: 6 }}>
-                      <span style={{ color: JOINT_COLORS[j.type] }}>{JOINT_ICONS[j.type]}</span><span>{j.name}</span><span style={{ fontSize: 9, color: "#475569" }}>({j.type})</span>
+                      <span style={{ color: JOINT_COLORS[j.type] }}>{JOINT_ICONS[j.type]}</span><span>{j.name}</span><span style={{ fontSize: 9, color: "#8392a5" }}>({j.type})</span>
                     </div>
                   ))}
                 </div>
               )}
             </div>
           )}
-          {activeTab === "info" && !selectedLinkData && <div style={{ padding: 16, fontSize: 11, color: "#475569", textAlign: "center" }}>Select a link to view details</div>}
+          {activeTab === "info" && !selectedLinkData && <div style={{ padding: 16, fontSize: 11, color: "#8392a5", textAlign: "center" }}>Select a link to view details</div>}
         </div>
 
         <div style={{ padding: 8, borderTop: "1px solid #1e293b", display: "flex", gap: 6 }}>
@@ -2348,32 +2470,18 @@ function URDFEditor() {
       </div>
 
       {/* Left resize handle */}
-      <div onMouseDown={startDrag(isDragL)} style={{ width: 4, cursor: "col-resize", background: "transparent", flexShrink: 0 }}
+      <div className="resize-handle" onMouseDown={startDrag(isDragL)} style={{ width: 4, cursor: "col-resize", background: "transparent", flexShrink: 0 }}
         onMouseEnter={(e) => (e.currentTarget.style.background = "#1e3a5f")} onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")} />
 
       {/* ═══ CENTER: 3D VIEWPORT ═══ */}
-      <div style={{ flex: 1, position: "relative", minWidth: 0 }}>
-        <Viewport parsedData={parsedData} selectedLink={selectedLink} onSelectLink={setSelectedLink} jointValues={jointValues} displayOpts={displayOpts} activeJoint={activeJoint} />
-        <div style={{ position: "absolute", top: 10, left: 12, fontSize: 10, color: "#334155", lineHeight: 1.6, pointerEvents: "none" }}>LMB: Orbit | RMB: Pan | Scroll: Zoom</div>
-        <div style={{ position: "absolute", top: 10, right: 12, display: "flex", gap: 6, pointerEvents: "none" }}>
-          {Object.entries(JOINT_COLORS).map(([type, color]) => (
-            <div key={type} style={{ display: "flex", alignItems: "center", gap: 3, fontSize: 9, color: "#475569" }}>
-              <span style={{ width: 7, height: 7, borderRadius: "50%", background: color, display: "inline-block" }} />{type}
-            </div>
-          ))}
-        </div>
+      <div className="viewport-panel" style={{ flex: 1, position: "relative", minWidth: 0 }}>
+        <Viewport parsedData={parsedData} selectedLink={selectedLink} onSelectLink={setSelectedLink} jointValues={jointValues} displayOpts={displayOpts} activeJoint={activeJoint} fitRequest={fitRequest} />
+        <div className="viewport-heading"><strong>3D Preview</strong><span>Drag to orbit · Right-drag to pan · Scroll to zoom</span></div>
+        <button className="app-action" style={{ position: "absolute", top: 16, right: 16 }} onClick={() => setFitRequest(v => v + 1)}>Fit view</button>
         {/* Display options toolbar */}
-        <div style={{ position: "absolute", bottom: 10, left: "50%", transform: "translateX(-50%)", display: "flex", alignItems: "center", gap: 10, background: "#0d1017ee", border: "1px solid #1e293b", borderRadius: 6, padding: "5px 14px", fontSize: 11, zIndex: 10 }}>
-          {[
-            { key: "showMesh", label: "Mesh", icon: "◼" },
-            { key: "showOrigin", label: "Origin", icon: "✛" },
-            { key: "showCollision", label: "Collision", icon: "◻" },
-          ].map(({ key, label, icon }) => (
-            <label key={key} style={{ display: "flex", alignItems: "center", gap: 4, color: displayOpts[key] ? "#e2e8f0" : "#475569", cursor: "pointer", userSelect: "none", transition: "color .15s" }}
-              onClick={() => toggleOpt(key)}>
-              <span style={{ width: 14, height: 14, borderRadius: 3, border: `1.5px solid ${displayOpts[key] ? (key === "showCollision" ? "#22ee66" : "#38bdf8") : "#334155"}`, background: displayOpts[key] ? (key === "showCollision" ? "#22ee6622" : "#38bdf822") : "transparent", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 8, lineHeight: 1, color: displayOpts[key] ? "#fff" : "transparent", transition: "all .15s" }}>✓</span>
-              <span style={{ fontSize: 10 }}>{icon} {label}</span>
-            </label>
+        <div className="display-toolbar" role="group" aria-label="Preview display">
+          {[["showMesh", "Visuals"], ["showOrigin", "Origins"], ["showCollision", "Collisions"]].map(([key, label]) => (
+            <button key={key} className="display-toggle" aria-pressed={displayOpts[key]} onClick={() => toggleOpt(key)}>{label}</button>
           ))}
           <span style={{ width: 1, height: 16, background: "#1e293b" }} />
           <label style={{ display: "flex", alignItems: "center", gap: 6, color: "#94a3b8", fontSize: 10, cursor: "pointer", userSelect: "none" }}>
@@ -2386,18 +2494,18 @@ function URDFEditor() {
       </div>
 
       {/* Right resize handle */}
-      <div onMouseDown={startDrag(isDragR)} style={{ width: 4, cursor: "col-resize", background: "transparent", flexShrink: 0 }}
+      <div className="resize-handle" onMouseDown={startDrag(isDragR)} style={{ width: 4, cursor: "col-resize", background: "transparent", flexShrink: 0 }}
         onMouseEnter={(e) => (e.currentTarget.style.background = "#1e3a5f")} onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")} />
 
       {/* ═══ RIGHT PANEL: Graph + Code ═══ */}
-      <div id="right-col" style={{ width: rightWidth, flexShrink: 0, display: "flex", flexDirection: "column", borderLeft: "1px solid #1e293b", background: "#0f1219" }}>
+      <div className="source-panel" id="right-col" style={{ width: rightWidth, flexShrink: 0, display: "flex", flexDirection: "column", borderLeft: "1px solid #1e293b", background: "#0f1219" }}>
 
         {/* Connection Graph */}
         <div style={{ height: 28, display: "flex", alignItems: "center", padding: "0 12px", borderBottom: "1px solid #1e293b", background: "#0d1017", gap: 8, flexShrink: 0 }}>
           <span style={{ fontSize: 11, color: "#64748b" }}>⬡</span>
           <span style={{ fontSize: 11, color: "#64748b" }}>Connection Graph</span>
           <div style={{ flex: 1 }} />
-          <span style={{ fontSize: 10, color: "#334155" }}>drag to pan · scroll to zoom</span>
+          <span style={{ fontSize: 10, color: "#6b8096" }}>drag to pan · scroll to zoom</span>
         </div>
         <div style={{ height: graphHeight, flexShrink: 0 }}>
           <ConnectionGraph parsedData={parsedData} selectedLink={selectedLink} onSelectLink={setSelectedLink} />
@@ -2414,24 +2522,20 @@ function URDFEditor() {
             <span style={{ fontSize: 11, color: "#64748b" }}>URDF Source</span>
             <div style={{ flex: 1 }} />
             <input ref={fileInputRef} type="file" accept=".urdf,.xml,.xacro" onChange={loadFile} style={{ display: "none" }} />
-            <button onClick={() => fileInputRef.current?.click()} style={{ padding: "2px 7px", background: "#1e293b", border: "1px solid #334155", borderRadius: 3, color: "#94a3b8", fontSize: 10, cursor: "pointer", fontFamily: "inherit", display: "flex", alignItems: "center", gap: 3, lineHeight: 1 }}
-              onMouseEnter={(e) => { e.currentTarget.style.background = "#334155"; e.currentTarget.style.color = "#e2e8f0"; }}
-              onMouseLeave={(e) => { e.currentTarget.style.background = "#1e293b"; e.currentTarget.style.color = "#94a3b8"; }}>
-              📂 Load
-            </button>
-            <button onClick={() => { const blob = new Blob([code], { type: "text/xml" }); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = (parsedData?.name || "robot") + ".urdf"; a.click(); URL.revokeObjectURL(url); }}
-              style={{ padding: "2px 7px", background: "#1e293b", border: "1px solid #334155", borderRadius: 3, color: "#94a3b8", fontSize: 10, cursor: "pointer", fontFamily: "inherit", display: "flex", alignItems: "center", gap: 3, lineHeight: 1 }}
-              onMouseEnter={(e) => { e.currentTarget.style.background = "#334155"; e.currentTarget.style.color = "#e2e8f0"; }}
-              onMouseLeave={(e) => { e.currentTarget.style.background = "#1e293b"; e.currentTarget.style.color = "#94a3b8"; }}>
-              💾 Save
-            </button>
-            <span style={{ fontSize: 10, color: "#334155" }}>{code.split("\n").length} lines</span>
+            <span style={{ fontSize: 10, color: "#6b8096" }}>{code.split("\n").length} lines</span>
           </div>
           <div style={{ flex: 1, minHeight: 0 }}>
             <CodeEditor code={code} onChange={setCode} />
           </div>
         </div>
       </div>
+      </main>
+      <footer className="status-bar" role="status" aria-live="polite">
+        <span className="status-dot" style={{ background: parseError ? "#fbbf24" : pending ? "#94a3b8" : "#5eead4" }} />
+        <span>{pending ? "Updating preview…" : parseError ? "Invalid URDF · Last valid preview retained" : "URDF valid"}</span>
+        <span style={{ flex: 1 }} />
+        <span>{movableJoints.length} movable joints</span><span>Units: m / rad</span>
+      </footer>
     </div>
   );
 }
